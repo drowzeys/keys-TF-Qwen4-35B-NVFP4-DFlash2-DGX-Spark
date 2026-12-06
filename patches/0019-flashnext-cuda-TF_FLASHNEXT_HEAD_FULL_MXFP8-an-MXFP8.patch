@@ -1,0 +1,115 @@
+From f42369a2b83bb516f9cc6aab43968d785fea12f8 Mon Sep 17 00:00:00 2001
+From: Arian Maleki <6453083+amaleki@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 21:37:27 -0800
+Subject: [PATCH 19/23] flashnext cuda: TF_FLASHNEXT_HEAD_FULL_MXFP8, an MXFP8
+ copy of lm_head for whole-row passes
+
+Beside the two-stage head. Not bit-identical to the BF16 head; off unless the switch is set. A later patch of this
+series restricts it to sampled whole rows.
+---
+ zig/src/families/flashnext/cuda_batch_head.zig  |  2 +-
+ zig/src/families/flashnext/cuda_batch_state.zig |  2 ++
+ zig/src/families/flashnext/cuda_projection.zig  | 10 +++++++++-
+ zig/src/families/flashnext/cuda_prompt.zig      | 11 ++++++++++-
+ 4 files changed, 22 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_batch_head.zig b/zig/src/families/flashnext/cuda_batch_head.zig
+index 7d70dcffd..678c7e9d7 100644
+--- a/zig/src/families/flashnext/cuda_batch_head.zig
++++ b/zig/src/families/flashnext/cuda_batch_head.zig
+@@ -87,7 +87,7 @@ fn fast(self: anytype, n: usize) ?*const @import("cuda_head2.zig").Head2 {
+ pub fn projectHead(self: anytype, out: u64, n: usize) !void {
+     const s = self.s;
+     if (self.m.head.n == vocab) {
+-        _ = try self.lane(s.mixed, s.xsm, self.m.head, out, s.dummy, n, 1);
++        _ = try self.lane(s.mixed, s.xsm, self.m.head_full orelse self.m.head, out, s.dummy, n, 1);
+         return;
+     }
+     if (self.m.head.n != vocab / 2 or n > s.cap or n > s.head_rows) return error.UnexpectedTensor;
+diff --git a/zig/src/families/flashnext/cuda_batch_state.zig b/zig/src/families/flashnext/cuda_batch_state.zig
+index 06aca8434..cce66e730 100644
+--- a/zig/src/families/flashnext/cuda_batch_state.zig
++++ b/zig/src/families/flashnext/cuda_batch_state.zig
+@@ -589,6 +589,8 @@ pub const Model = struct {
+     head: Q4,
+     /// The two-stage head beside `head` (cuda_head2.zig), null: off.
+     head2: ?*const @import("cuda_head2.zig").Head2 = null,
++    /// TF_FLASHNEXT_HEAD_FULL_MXFP8: whole-row passes read this copy of `head` (the two-stage head keeps `head`), null: none.
++    head_full: ?Q4 = null,
+     ngram: *const ple.Ngram,
+     /// --loop: the bridges between the core's passes (cuda_loop.zig); null: every layer once.
+     loop: ?*const @import("cuda_loop.zig").Loop = null,
+diff --git a/zig/src/families/flashnext/cuda_projection.zig b/zig/src/families/flashnext/cuda_projection.zig
+index 16c71293a..4d0d2cad8 100644
+--- a/zig/src/families/flashnext/cuda_projection.zig
++++ b/zig/src/families/flashnext/cuda_projection.zig
+@@ -33,6 +33,14 @@ pub fn dense(gpa: std.mem.Allocator, driver: *const cuda.Driver, t: core.safeten
+ /// checkpoint ships), read by the MXFP8 qmmf kernels at a little over half the bytes; the numerics change.
+ pub const Role = enum { body, head };
+ 
++/// TF_FLASHNEXT_HEAD_FULL_MXFP8=1: beside the BF16 lm_head the two-stage head needs (cuda_head2.zig), an MXFP8 copy that
++/// scores the passes needing whole rows (sampled draws, masks): greedy rows keep the exact two-stage head, the others read
++/// half the bytes. About 0.5 GiB more on the device; whole-row scores are then the MXFP8 copy's, not the BF16 head's.
++pub fn headFullMx() bool {
++    const v = std.c.getenv("TF_FLASHNEXT_HEAD_FULL_MXFP8") orelse return false;
++    return std.mem.eql(u8, std.mem.span(v), "1");
++}
++
+ pub fn requantize(role: Role) !bool {
+     const v = std.mem.span(std.c.getenv("TF_FLASHNEXT_DENSE_MXFP8") orelse return false);
+     if (std.mem.eql(u8, v, "0")) return false;
+@@ -67,7 +75,7 @@ fn mxRows(bytes: []const u8, codes: []u8, scales: []u8, k: usize, from: usize, t
+ }
+ 
+ /// A BF16 [n, k] projection re-quantized to MXFP8 on the host (rows split across threads), then packed as `mxfp8` packs one.
+-fn denseMx(gpa: std.mem.Allocator, driver: *const cuda.Driver, t: core.safetensors.Tensor) !Projection {
++pub fn denseMx(gpa: std.mem.Allocator, driver: *const cuda.Driver, t: core.safetensors.Tensor) !Projection {
+     const n = t.dim(0);
+     const k = t.dim(1);
+     const codes = try gpa.alloc(u8, n * k);
+diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
+index 18357c62e..f22bf85cb 100644
+--- a/zig/src/families/flashnext/cuda_prompt.zig
++++ b/zig/src/families/flashnext/cuda_prompt.zig
+@@ -107,6 +107,8 @@ pub const Engine = struct {
+     head_q: Q4,
+     /// The two-stage verify head (cuda_head2.zig), null: off.
+     head2: ?*@import("cuda_head2.zig").Head2 = null,
++    /// TF_FLASHNEXT_HEAD_FULL_MXFP8: the lm_head's MXFP8 copy for whole-row passes beside the two-stage head, null: none.
++    head_mx: ?Q4 = null,
+     eos: i64,
+     layers: [@import("cuda_shape.zig").layers_cap]Layer,
+     n_layers: usize,
+@@ -207,6 +209,12 @@ pub const Engine = struct {
+             @import("cuda_head2.zig").current = e.head2;
+         }
+         errdefer if (e.head2) |h2| h2.free(gpa);
++        e.head_mx = null;
++        if (e.head2 != null and e.head_q.native != null and e.head_q.native.?.mode == .bf16 and @import("cuda_projection.zig").headFullMx()) {
++            e.head_mx = try @import("cuda_projection.zig").denseMx(gpa, driver, head_tensor);
++            std.log.info("flashnext: lm_head: two-stage (BF16) for greedy rows, an MXFP8 copy for whole rows", .{});
++        }
++        errdefer if (e.head_mx) |*h| h.free();
+         var pack_mod = try cuda.Module.load(driver, cuda.kernels.experts_pack);
+         defer pack_mod.unload();
+         const pack_fn = try pack_mod.function(weights.pack_symbol);
+@@ -259,6 +267,7 @@ pub const Engine = struct {
+         e.ngram.deinit();
+         for (e.layers[0..e.n_layers]) |*l| l.free(e.gpa);
+         if (e.head2) |h2| h2.free(e.gpa);
++        if (e.head_mx) |*h| h.free();
+         e.head_q.free();
+         e.mixer.free();
+         e.table.deinit();
+@@ -298,7 +307,7 @@ pub const Engine = struct {
+     /// The resident weights a pass reads, with the taught layers' pockets.
+     pub fn model(e: *Engine) batch.Model {
+         const m = e.pockets.mask();
+-        return .{ .table_w = e.table.w.ptr, .table_s = e.table.s.ptr, .table_b = e.table.b.ptr, .table_dense = e.table.dense, .collective = e.collective, .layers = e.layers[0..e.n_layers], .mixer = e.mixer, .head = e.head_q, .head2 = e.head2, .ngram = &e.ngram, .loop = e.loop, .pocket = if (m != 0) .{ .ctx = e, .add = servePocket, .layers = m } else null };
++        return .{ .table_w = e.table.w.ptr, .table_s = e.table.s.ptr, .table_b = e.table.b.ptr, .table_dense = e.table.dense, .collective = e.collective, .layers = e.layers[0..e.n_layers], .mixer = e.mixer, .head = e.head_q, .head2 = e.head2, .head_full = e.head_mx, .ngram = &e.ngram, .loop = e.loop, .pocket = if (m != 0) .{ .ctx = e, .add = servePocket, .layers = m } else null };
+     }
+ 
+     /// The weights a pass of streams that read the model as shipped reads (untaught): the pockets left out.
+-- 
+2.56.0.windows.4
+

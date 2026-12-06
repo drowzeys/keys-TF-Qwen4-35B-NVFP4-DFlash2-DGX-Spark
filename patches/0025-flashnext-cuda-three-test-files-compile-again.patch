@@ -1,0 +1,64 @@
+From 232ff99856456d21dc25b557bde11a19078dd468 Mon Sep 17 00:00:00 2001
+From: Arian Maleki <6453083+amaleki@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:05:54 -0800
+Subject: [PATCH 25/25] flashnext cuda: three test files compile again
+
+cuda_window_graph_test.zig built a SharedKey without the head_k the two-stage head's patch added to it;
+cuda_split_lane_test.zig's stand-in for a pass lacked the hooks and slots_b16 fields the shared expert's path now
+reads (TF_FLASHNEXT_PROMPT_SHARED_MX, TF_FLASHNEXT_MOE_B16); cuda_paging_snap_test.zig built a Paged without the
+layers count the loop's patch added. Tests only.
+
+With these, every Flash Next CUDA file that holds tests passes as its own test root on Linux aarch64
+(-Dflashnext-shape=a3b, no GPU), with the cuda and lanes modules' tests: 102 roots, 18476 tests. Before this
+series' patches 42 of those roots did not compile, all through the Paged literal.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AjVGG7QAtgody43fa3tjQv
+---
+ zig/src/families/flashnext/cuda_paging_snap_test.zig  | 2 +-
+ zig/src/families/flashnext/cuda_split_lane_test.zig   | 2 ++
+ zig/src/families/flashnext/cuda_window_graph_test.zig | 2 +-
+ 3 files changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_paging_snap_test.zig b/zig/src/families/flashnext/cuda_paging_snap_test.zig
+index 57416b2ef..2e5d793fc 100644
+--- a/zig/src/families/flashnext/cuda_paging_snap_test.zig
++++ b/zig/src/families/flashnext/cuda_paging_snap_test.zig
+@@ -68,7 +68,7 @@ const Fixture = struct {
+         };
+     }
+     fn paged(f: *Fixture, d: *const cuda.Driver) pages.Paged {
+-        return .{ .base = 0x4000_0000, .table = .{ .d = d, .ptr = 0x5000, .len = 0, .borrowed = true }, .ids = &f.ids, .tokens = 64, .own_ids = false };
++        return .{ .base = 0x4000_0000, .table = .{ .d = d, .ptr = 0x5000, .len = 0, .borrowed = true }, .ids = &f.ids, .tokens = 64, .own_ids = false, .layers = wt.attn_n };
+     }
+     fn seq(f: *Fixture, d: *const cuda.Driver) prompt.Seq {
+         return .{ .conv = &f.conv, .state = &f.states, .kc = &f.kv[0], .vc = &f.kv[1], .ikc = &f.kv[2], .pooled = &f.kv[3], .paged = f.paged(d), .tail = .{ .d = d, .ptr = 0x9000_0000, .len = 0, .borrowed = true }, .history = .{ 5, 9 }, .fed = 150, .logits = &.{}, .cap = 200 };
+diff --git a/zig/src/families/flashnext/cuda_split_lane_test.zig b/zig/src/families/flashnext/cuda_split_lane_test.zig
+index 327bac9ec..5d3d5a88a 100644
+--- a/zig/src/families/flashnext/cuda_split_lane_test.zig
++++ b/zig/src/families/flashnext/cuda_split_lane_test.zig
+@@ -274,6 +274,8 @@ test "shared expert composition keeps whole direct slots and split full-K output
+         m: parts.Model,
+         stream: cuda.Stream,
+         tri: struct { own: ?*SharedGlue },
++        hooks: struct { prompt: bool = false } = .{}, // TF_FLASHNEXT_PROMPT_SHARED_MX reads it (cuda_shared_split.zig)
++        slots_b16: bool = false, // TF_FLASHNEXT_MOE_B16 (cuda_batch_side.down)
+     };
+     // the lane's 128-row tile loaded (from qmmf.prompt_rows rows): the whole down still goes direct at 512 rows
+     r.k.native_lane.prompt = @splat(@splat(cuda.Function{ .d = &r.d, .handle = @ptrFromInt(prompt_id) }));
+diff --git a/zig/src/families/flashnext/cuda_window_graph_test.zig b/zig/src/families/flashnext/cuda_window_graph_test.zig
+index 4183d94e9..b934dec78 100644
+--- a/zig/src/families/flashnext/cuda_window_graph_test.zig
++++ b/zig/src/families/flashnext/cuda_window_graph_test.zig
+@@ -366,7 +366,7 @@ fn sharedKey(lanes: []const parts.Lane) wg.SharedKey {
+     var s: parts.Scratch = undefined;
+     s.h = 0x3000;
+     s.cap = 64;
+-    return .init(lanes, &s, 0x5000, 0x4000, 0x6000, false);
++    return .init(lanes, &s, 0x5000, 0x4000, 0x6000, false, 0);
+ }
+ 
+ test "shared window keys: any lane's layer at a new address is a new key on the same slot; equal tables equal keys" {
+-- 
+2.56.0.windows.4
+

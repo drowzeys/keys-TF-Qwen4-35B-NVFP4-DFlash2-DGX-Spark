@@ -1,0 +1,174 @@
+From 3ebaac61bfac36f61d9d6cafcadd9379d79284b6 Mon Sep 17 00:00:00 2001
+From: Arian Maleki <6453083+amaleki@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 22:49:01 -0800
+Subject: [PATCH 23/23] flashnext cuda: lm_head's MXFP8 copy only for sampled
+ whole rows
+
+With TF_FLASHNEXT_HEAD_FULL_MXFP8 an undrafted round scored greedy rows with the MXFP8 copy while drafted windows
+used the exact BF16 two-stage head, so a greedy reply differed between drafted and "draft": false. Rows that are
+only sampled from are now named (Hooks.head_k == head_sampled) and only those take the copy.
+---
+ .../families/flashnext/cuda_batch_head.zig    | 10 +++----
+ .../families/flashnext/cuda_batch_state.zig   |  6 +++-
+ zig/src/families/flashnext/cuda_lanes.zig     | 29 ++++++++++++++++---
+ .../families/flashnext/cuda_lanes_verify.zig  |  6 ++--
+ zig/src/families/flashnext/cuda_prompt.zig    |  4 ++-
+ .../flashnext/cuda_prompt_windows.zig         |  3 +-
+ 6 files changed, 43 insertions(+), 15 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_batch_head.zig b/zig/src/families/flashnext/cuda_batch_head.zig
+index e55b5523b..d47a6fef1 100644
+--- a/zig/src/families/flashnext/cuda_batch_head.zig
++++ b/zig/src/families/flashnext/cuda_batch_head.zig
+@@ -31,7 +31,7 @@ pub fn head(self: anytype, logits_host: ?[]u8) !void {
+             }
+             try self.readoutKeep(self.m.mixer, 0, n, mixer_keep);
+             const out = if (self.hooks.logits_out != 0) self.hooks.logits_out else return error.UnexpectedTensor;
+-            if (if (logits_host == null) fast(self, n) else null) |h2| try h2.project(self, self.m.head.native.?, out, n, self.hooks.head_k) else try projectHeadAs(self, out, n, self.hooks.head_k != 0);
++            if (if (logits_host == null) fast(self, n) else null) |h2| try h2.project(self, self.m.head.native.?, out, n, self.hooks.head_k) else try projectHeadAs(self, out, n, self.hooks.head_k != @import("cuda_batch_state.zig").head_sampled);
+             row0 = 0;
+             for (self.lanes) |l| {
+                 try self.copy(l.logits, out + row0 * vocab * 2, l.rows * vocab * 2);
+@@ -79,18 +79,18 @@ pub fn head(self: anytype, logits_host: ?[]u8) !void {
+ fn fast(self: anytype, n: usize) ?*const @import("cuda_head2.zig").Head2 {
+     const h2 = self.m.head2 orelse return null;
+     const w = self.m.head.native orelse return null;
+-    if (self.hooks.head_k == 0 or self.m.collective != null or self.m.head.n != vocab or n > @import("cuda_head2.zig").max_rows) return null;
++    if (self.hooks.head_k == 0 or self.hooks.head_k == @import("cuda_batch_state.zig").head_sampled or self.m.collective != null or self.m.head.n != vocab or n > @import("cuda_head2.zig").max_rows) return null;
+     if (w.mode != .bf16 or w.scale != 1.0 or cuda.qmmf.slices(w) != 1 or n >= cuda.qmmf.prompt_rows) return null;
+     return h2;
+ }
+ 
+ /// Column tiles keep their own reduction order; each gathered row restores global vocabulary order.
+ pub fn projectHead(self: anytype, out: u64, n: usize) !void {
+-    return projectHeadAs(self, out, n, false);
++    return projectHeadAs(self, out, n, true);
+ }
+ 
+-/// `exact`: rows whose argmax must be the two-stage head's (greedy rows, a prompt's last row) skip the MXFP8 copy
+-/// of TF_FLASHNEXT_HEAD_FULL_MXFP8, so a greedy reply does not depend on which path a round's rows took.
++/// `exact`: every pass but one of sampled whole rows (Hooks.head_k == head_sampled) keeps the BF16 head, so a greedy
++/// reply is the same drafted or not; only those sampled rows take TF_FLASHNEXT_HEAD_FULL_MXFP8's copy.
+ pub fn projectHeadAs(self: anytype, out: u64, n: usize, exact: bool) !void {
+     const s = self.s;
+     if (self.m.head.n == vocab) {
+diff --git a/zig/src/families/flashnext/cuda_batch_state.zig b/zig/src/families/flashnext/cuda_batch_state.zig
+index cce66e730..bea907ad1 100644
+--- a/zig/src/families/flashnext/cuda_batch_state.zig
++++ b/zig/src/families/flashnext/cuda_batch_state.zig
+@@ -159,10 +159,14 @@ pub const Hooks = struct {
+     marks: [max_marks]Mark = .{ .{}, .{} },
+     /// TF_FLASHNEXT_GRAPH_TAIL: a lone verify's copies and row best around the pass, in its graph when it has one.
+     tail: ?*const @import("cuda_graph_tail.zig").Tail = null,
+-    /// `.all` rows drawn greedily (1) or from a top_k <= 64 (k) take the two-stage head (cuda_head2.zig); 0: the full head.
++    /// `.all` rows drawn greedily (1) or from a top_k <= 64 (k) take the two-stage head (cuda_head2.zig); 0: the full head;
++    /// head_sampled: whole rows that are only sampled from, which may take the head's MXFP8 copy (Model.head_full).
+     head_k: u8 = 0,
+ };
+ 
++/// Hooks.head_k for sampled whole rows: no greedy row is in the pass, so TF_FLASHNEXT_HEAD_FULL_MXFP8's copy may score it.
++pub const head_sampled: u8 = 255;
++
+ /// Rows a layer's pending-row log holds, and the pending count past which a chain stores its state in place.
+ pub const late_rows: usize = 48;
+ pub const late_store: usize = 12;
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index fa6a11db1..854072d31 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -495,10 +495,31 @@ pub fn Namespace(comptime Tri: type) type {
+             const env_rows = try @import("sys").environment.read(usize, "TF_FLASHNEXT_WINDOW_ROWS", mtp.round_rows);
+             const cap = @min(@min(env_rows, mtp.round_rows), self.engine.chunk);
+             try @import("cuda_lanes_verify.zig").windows(self, windows, out, drafted[0..held], row_ids, cap);
+-            var at: usize = 0;
+-            while (at < plain) : (at += round_streams) {
+-                const n = @min(round_streams, plain - at);
+-                if (self.ranks) |r| try r.round(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr) else try self.engine.round(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr);
++            if (self.ranks) |r| {
++                var at: usize = 0;
++                while (at < plain) : (at += round_streams) {
++                    const n = @min(round_streams, plain - at);
++                    try r.round(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr);
++                }
++            } else for ([_]u8{ 0, @import("cuda_batch_state.zig").head_sampled }) |head_k| {
++                // sampled whole rows take their own rounds (the head's MXFP8 copy may score them); the rest keep the exact head
++                var gs: [round_streams]*prompt.Seq = undefined;
++                var gi: [round_streams]u32 = undefined;
++                var n: usize = 0;
++                self.engine.round_head_k = head_k;
++                defer self.engine.round_head_k = 0;
++                for (seqs[0..plain], ids[0..plain], at_window[0..plain], 0..) |q, id, wi, i| {
++                    const whole = @import("cuda_lanes_verify.zig").headK(windows[wi]) == @import("cuda_batch_state.zig").head_sampled;
++                    if (whole == (head_k != 0)) {
++                        gs[n] = q;
++                        gi[n] = id;
++                        n += 1;
++                    }
++                    if (n == round_streams or (n > 0 and i + 1 == plain)) {
++                        try self.engine.round(Tri, self.tri(), gs[0..n], gi[0..n], self.logits.ptr);
++                        n = 0;
++                    }
++                }
+             }
+             for (seqs[0..plain], at_window[0..plain]) |q, wi| out[wi].sampled[0] = try self.tokenAt(q, windows[wi].stream, windows[wi].positions[0], windows[wi].masks);
+         }
+diff --git a/zig/src/families/flashnext/cuda_lanes_verify.zig b/zig/src/families/flashnext/cuda_lanes_verify.zig
+index d660a27e8..33f93c65c 100644
+--- a/zig/src/families/flashnext/cuda_lanes_verify.zig
++++ b/zig/src/families/flashnext/cuda_lanes_verify.zig
+@@ -51,13 +51,13 @@ pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, draft
+ }
+ 
+ /// The two-stage head's k for a window's draws (cuda_head2.zig): 1 greedy, top_k for a candidates draw when
+-/// TF_FLASHNEXT_HEAD2_TOPK=1, else 0 (whole rows).
+-fn headK(w: be.Window) u8 {
++/// TF_FLASHNEXT_HEAD2_TOPK=1, else whole rows: head_sampled for an unmasked sampled draw, 0 (the exact head) otherwise.
++pub fn headK(w: be.Window) u8 {
+     if (w.masks.len != 0) return 0;
+     const sm = w.stream.sampling;
+     if (!mtp.isSampled(sm)) return 1;
+     if (draw.usable(sm.?) and @import("cuda_head2.zig").topkOn()) return @intCast(sm.?.top_k);
+-    return 0;
++    return @import("cuda_batch_state.zig").head_sampled;
+ }
+ 
+ test {
+diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
+index 1ab0798c5..ab3d72dbf 100644
+--- a/zig/src/families/flashnext/cuda_prompt.zig
++++ b/zig/src/families/flashnext/cuda_prompt.zig
+@@ -137,6 +137,8 @@ pub const Engine = struct {
+     pockets: pocket.Pockets = .{},
+     /// During a round of taught and untaught streams: its rows' pocket scales (0 on an untaught row); 0: none.
+     taught_rows: u64 = 0,
++    /// The next round()'s Hooks.head_k (0: the exact head; head_sampled: every row is a sampled whole row).
++    round_head_k: u8 = 0,
+     /// The routing and shared widths config.json selects (cuda_widths.zig); the scratch is sized and laid out by them.
+     widths: @import("cuda_widths.zig").Widths = @import("cuda_widths.zig").default,
+     pub fn init(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, stream: *cuda.Stream, model_dir: []const u8) !*Engine {
+@@ -501,7 +503,7 @@ pub const Engine = struct {
+             .m = if (reads == .none) e.shipped() else e.model(),
+             .seq = rows[0].seq,
+             .lanes = rows,
+-            .hooks = .{ .logits = .all, .logits_out = out },
++            .hooks = .{ .logits = .all, .logits_out = out, .head_k = e.round_head_k },
+         };
+         const has_media = for (seqs) |q| {
+             if (q.media != null) break true;
+diff --git a/zig/src/families/flashnext/cuda_prompt_windows.zig b/zig/src/families/flashnext/cuda_prompt_windows.zig
+index 58c2b94c8..433e7a77d 100644
+--- a/zig/src/families/flashnext/cuda_prompt_windows.zig
++++ b/zig/src/families/flashnext/cuda_prompt_windows.zig
+@@ -30,7 +30,8 @@ pub fn windows(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, o
+     var cap: usize = 0;
+     // the pass's head: the widest draw's top_k, or the full head if any window needs whole rows
+     var head_k: u8 = wins[0].head_k;
+-    for (wins) |w| head_k = if (head_k == 0 or w.head_k == 0) 0 else @max(head_k, w.head_k);
++    const sampled = @import("cuda_batch_state.zig").head_sampled;
++    for (wins) |w| head_k = if (head_k == 0 or w.head_k == 0 or (head_k == sampled) != (w.head_k == sampled)) 0 else @max(head_k, w.head_k);
+     for (wins) |w| {
+         if (w.ids.len == 0 or w.seq.fed + w.ids.len > w.seq.cap) return error.UnexpectedTensor;
+         total += w.ids.len;
+-- 
+2.56.0.windows.4
+

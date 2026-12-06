@@ -1,0 +1,185 @@
+From e27bb1902096340dc95e7d192033d90d6bc79225 Mon Sep 17 00:00:00 2001
+From: Arian Maleki <6453083+amaleki@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 19:01:09 -0800
+Subject: [PATCH 24/25] flashnext cuda: drafted sampled whole rows verify apart
+ from greedy windows
+
+With TF_FLASHNEXT_HEAD_FULL_MXFP8 a sampled stream's drafted window took the head's MXFP8 copy when it verified alone
+or beside other sampled streams, and the exact BF16 head when a greedy stream's window shared its pass (a mixed pass
+falls back to the exact head, cuda_prompt_windows.zig). A seeded sampled reply then depended on the streams it ran
+beside. The plain rounds already keep the two kinds in rounds of their own (patch 0023); the drafted windows now do
+the same when the engine holds the copy. Without the copy the grouping is unchanged.
+
+Not built: written after the series' last build. cuda_lanes_verify_test.zig carries a test of the grouping.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AjVGG7QAtgody43fa3tjQv
+---
+ zig/src/families/flashnext/cuda_lanes.zig     |  2 +-
+ .../families/flashnext/cuda_lanes_verify.zig  | 80 +++++++++++--------
+ .../flashnext/cuda_lanes_verify_test.zig      | 25 +++++-
+ 3 files changed, 70 insertions(+), 37 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index 854072d31..e4a4d6b78 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -494,7 +494,7 @@ pub fn Namespace(comptime Tri: type) type {
+             }
+             const env_rows = try @import("sys").environment.read(usize, "TF_FLASHNEXT_WINDOW_ROWS", mtp.round_rows);
+             const cap = @min(@min(env_rows, mtp.round_rows), self.engine.chunk);
+-            try @import("cuda_lanes_verify.zig").windows(self, windows, out, drafted[0..held], row_ids, cap);
++            try @import("cuda_lanes_verify.zig").windows(self, windows, out, drafted[0..held], row_ids, cap, self.engine.head_mx != null);
+             if (self.ranks) |r| {
+                 var at: usize = 0;
+                 while (at < plain) : (at += round_streams) {
+diff --git a/zig/src/families/flashnext/cuda_lanes_verify.zig b/zig/src/families/flashnext/cuda_lanes_verify.zig
+index 33f93c65c..49c0bc87a 100644
+--- a/zig/src/families/flashnext/cuda_lanes_verify.zig
++++ b/zig/src/families/flashnext/cuda_lanes_verify.zig
+@@ -9,44 +9,56 @@ const draw = @import("cuda_mtp_draw.zig");
+ const round_streams = 32;
+ 
+ /// The drafted windows verified in shared passes of up to `cap` rows (both ranks' at TP=2), then drawn.
+-pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, drafted: []const usize, row_ids: []const [mtp.max_rows]u32, cap: usize) !void {
++/// `apart` (the engine holds TF_FLASHNEXT_HEAD_FULL_MXFP8's copy): sampled whole rows take passes of their own, as the
++/// plain rounds do (cuda_lanes.zig). Beside a greedy window their pass's head is the exact one, alone it is the copy
++/// (cuda_prompt_windows.zig), and a stream's reply must not depend on the streams it shares a round with.
++pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, drafted: []const usize, row_ids: []const [mtp.max_rows]u32, cap: usize, apart: bool) !void {
++    const head_sampled = @import("cuda_batch_state.zig").head_sampled;
+     var seqs: [round_streams]*prompt.Seq = undefined;
+     var ds: [round_streams]*mtp.Draft = undefined;
+     var idss: [round_streams][]const u32 = undefined;
+-    var at: usize = 0;
+-    while (at < drafted.len) {
+-        var n: usize = 0;
+-        var rows: usize = 0;
+-        while (at + n < drafted.len and n < round_streams) : (n += 1) {
+-            const w = wins[drafted[at + n]];
+-            if (n > 0 and rows + w.rows() > cap) break;
+-            const l = try self.lane(w.stream);
+-            seqs[n] = &l.seq;
+-            ds[n] = &l.draft.?;
+-            idss[n] = row_ids[drafted[at + n]][0..w.rows()];
+-            rows += w.rows();
+-        }
+-        // each window's draws decide its head: greedy 1, a top_k <= 64 draw k, whole rows (masks, wider draws) 0
+-        for (drafted[at..][0..n], ds[0..n]) |wi, d| d.head_k = headK(wins[wi]);
+-        if (n == 1 or cap <= 1) {
+-            // TF_FLASHNEXT_GRAPH_TAIL: draws' own condition for its row best, known before the pass
+-            for (drafted[at..][0..n], ds[0..n]) |wi, d| d.best_ahead = @import("cuda_mtp_draw.zig").bestFirst(wins[wi].stream.sampling, wins[wi].masks);
+-            for (seqs[0..n], ds[0..n], idss[0..n]) |q, d, ids| try self.ops().verify(q, d, ids);
+-        } else if (self.ranks) |r| {
+-            try r.verifyMany(@TypeOf(self.tri()), self.tri(), seqs[0..n], ds[0..n], idss[0..n], self.logits.ptr);
+-        } else try self.ops().verifyMany(seqs[0..n], ds[0..n], idss[0..n], self.logits.ptr);
+-        if (n > 1 and cap > 1 and self.ranks == null) {
+-            var sms: [round_streams]?mtp.Sampling = undefined;
+-            var masks: [round_streams][]const u32 = undefined;
+-            var outputs: [round_streams][]u32 = undefined;
+-            for (drafted[at..][0..n], 0..) |wi, i| {
+-                sms[i] = wins[wi].stream.sampling;
+-                masks[i] = wins[wi].masks;
+-                outputs[i] = out[wi].sampled[0..wins[wi].rows()];
++    var wis: [round_streams]usize = undefined;
++    for ([_]bool{ false, true }) |whole| {
++        if (whole and !apart) break;
++        var at: usize = 0;
++        while (at < drafted.len) {
++            var n: usize = 0;
++            var rows: usize = 0;
++            while (at < drafted.len and n < round_streams) : (at += 1) {
++                const w = wins[drafted[at]];
++                if (apart and (headK(w) == head_sampled) != whole) continue;
++                if (n > 0 and rows + w.rows() > cap) break;
++                const l = try self.lane(w.stream);
++                seqs[n] = &l.seq;
++                ds[n] = &l.draft.?;
++                idss[n] = row_ids[drafted[at]][0..w.rows()];
++                wis[n] = drafted[at];
++                rows += w.rows();
++                n += 1;
+             }
+-            try self.ops().drawsMany(self.logits.ptr, ds[0..n], sms[0..n], masks[0..n], outputs[0..n]);
+-        } else for (drafted[at..][0..n], ds[0..n]) |wi, d| try self.ops().draws(d, wins[wi].stream.sampling, wins[wi].masks, out[wi].sampled[0..wins[wi].rows()]);
+-        at += n;
++            if (n == 0) break;
++            const group: []const usize = wis[0..n];
++            // each window's draws decide its head: greedy 1, a top_k <= 64 draw k, whole rows (masks, wider draws) 0
++            for (group, ds[0..n]) |wi, d| d.head_k = headK(wins[wi]);
++            if (n == 1 or cap <= 1) {
++                // TF_FLASHNEXT_GRAPH_TAIL: draws' own condition for its row best, known before the pass
++                for (group, ds[0..n]) |wi, d| d.best_ahead = @import("cuda_mtp_draw.zig").bestFirst(wins[wi].stream.sampling, wins[wi].masks);
++                for (seqs[0..n], ds[0..n], idss[0..n]) |q, d, ids| try self.ops().verify(q, d, ids);
++            } else if (self.ranks) |r| {
++                try r.verifyMany(@TypeOf(self.tri()), self.tri(), seqs[0..n], ds[0..n], idss[0..n], self.logits.ptr);
++            } else try self.ops().verifyMany(seqs[0..n], ds[0..n], idss[0..n], self.logits.ptr);
++            if (n > 1 and cap > 1 and self.ranks == null) {
++                var sms: [round_streams]?mtp.Sampling = undefined;
++                var masks: [round_streams][]const u32 = undefined;
++                var outputs: [round_streams][]u32 = undefined;
++                for (group, 0..) |wi, i| {
++                    sms[i] = wins[wi].stream.sampling;
++                    masks[i] = wins[wi].masks;
++                    outputs[i] = out[wi].sampled[0..wins[wi].rows()];
++                }
++                try self.ops().drawsMany(self.logits.ptr, ds[0..n], sms[0..n], masks[0..n], outputs[0..n]);
++            } else for (group, ds[0..n]) |wi, d| try self.ops().draws(d, wins[wi].stream.sampling, wins[wi].masks, out[wi].sampled[0..wins[wi].rows()]);
++        }
+     }
+ }
+ 
+diff --git a/zig/src/families/flashnext/cuda_lanes_verify_test.zig b/zig/src/families/flashnext/cuda_lanes_verify_test.zig
+index 0ad18df5d..3aaed4d02 100644
+--- a/zig/src/families/flashnext/cuda_lanes_verify_test.zig
++++ b/zig/src/families/flashnext/cuda_lanes_verify_test.zig
+@@ -59,20 +59,25 @@ const Owner = struct {
+ };
+ 
+ fn run(o: *Owner, rows: []const usize, cap: usize) !void {
++    return runAs(o, rows, &.{ false, false, false, false }, cap, false);
++}
++
++/// `hot`: the windows whose streams sample (whole rows); `apart`: windows()'s.
++fn runAs(o: *Owner, rows: []const usize, hot: []const bool, cap: usize, apart: bool) !void {
+     var wins: [4]be.Window = undefined;
+     var out: [4]be.Verified = undefined;
+     var sampled: [4][mtp.max_rows]u32 = undefined;
+     var drafted: [4]usize = undefined;
+     var row_ids: [4][mtp.max_rows]u32 = undefined;
+     for (rows, 0..) |r, i| {
+-        o.streams[i].sampling = null;
++        o.streams[i].sampling = if (hot[i]) .{ .seed = 7, .temperature = 1, .top_k = 0 } else null;
+         wins[i] = .{ .stream = &o.streams[i], .pending = 0, .held = @intCast(r - 1), .tokens = &.{}, .parents = null, .positions = &.{} };
+         out[i] = .{ .sampled = &sampled[i], .drafts = &.{} };
+         drafted[i] = i;
+         row_ids[i] = @splat(1);
+     }
+     o.log = .{};
+-    try verify.windows(o, wins[0..rows.len], out[0..rows.len], drafted[0..rows.len], row_ids[0..rows.len], cap);
++    try verify.windows(o, wins[0..rows.len], out[0..rows.len], drafted[0..rows.len], row_ids[0..rows.len], cap, apart);
+ }
+ 
+ test "shared verify dispatch: at TP=2 a group goes to the ranks, a lone window and a split group verify alone" {
+@@ -99,3 +104,19 @@ test "shared verify dispatch: at TP=2 a group goes to the ranks, a lone window a
+     try t.expectEqualSlices(usize, &.{3}, o.log.calls[0..o.log.n]);
+     try t.expectEqual(@as(usize, 1), o.log.draw_groups);
+ }
++
++test "shared verify dispatch: sampled whole rows verify apart from greedy windows when the head has an MXFP8 copy" {
++    var o: Owner = .{};
++    // greedy, sampled, greedy, sampled: without the copy one shared pass, with it one pass a head
++    try runAs(&o, &.{ 2, 2, 2, 2 }, &.{ false, true, false, true }, 64, false);
++    try t.expectEqualSlices(usize, &.{4}, o.log.calls[0..o.log.n]);
++    try runAs(&o, &.{ 2, 2, 2, 2 }, &.{ false, true, false, true }, 64, true);
++    try t.expectEqualSlices(usize, &.{ 2, 2 }, o.log.calls[0..o.log.n]);
++    try t.expectEqual(@as(usize, 2), o.log.draw_groups);
++    // a lone sampled stream among greedy ones verifies alone, as it does with no neighbour
++    try runAs(&o, &.{ 2, 2, 2 }, &.{ false, true, false }, 64, true);
++    try t.expectEqualSlices(usize, &.{ 2, 0 }, o.log.calls[0..o.log.n]);
++    // one head among them all: the grouping is the one without the copy
++    try runAs(&o, &.{ 2, 3, 2 }, &.{ true, true, true }, 64, true);
++    try t.expectEqualSlices(usize, &.{3}, o.log.calls[0..o.log.n]);
++}
+-- 
+2.56.0.windows.4
+

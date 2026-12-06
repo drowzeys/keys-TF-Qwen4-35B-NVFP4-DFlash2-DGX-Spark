@@ -1,0 +1,104 @@
+From 58bbd21cdc43fecac135617c69c639757b6bf85e Mon Sep 17 00:00:00 2001
+From: Arian Maleki <6453083+amaleki@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 21:37:26 -0800
+Subject: [PATCH 10/23] flashnext cuda: a stitched group whose parts mix MXFP8
+ and BF16 loads
+
+The loader for local-inference-lab/Qwen4-35B-A3B-NVFP4, whose stitched projection groups hold parts of both formats.
+Written for that recipe as its patch 0018-flashnext-mixed-stitched-mxfp8 and carried here.
+---
+ zig/src/families/flashnext/cuda_config.zig    | 18 ++++++-------
+ .../flashnext/cuda_projection_load.zig        | 25 ++++++++++++++++++-
+ 2 files changed, 33 insertions(+), 10 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_config.zig b/zig/src/families/flashnext/cuda_config.zig
+index 4b5a3aff9..0973c1d90 100644
+--- a/zig/src/families/flashnext/cuda_config.zig
++++ b/zig/src/families/flashnext/cuda_config.zig
+@@ -160,8 +160,10 @@ fn modeloptMismatch(text: std.json.ObjectMap, quant: std.json.ObjectMap) ?[]cons
+     return null;
+ }
+ 
+-/// One loaded projection's parts: all MXFP8/32, or none listed (BF16); null when mixed or another format.
+-fn declared(entries: std.json.ObjectMap, layer: usize, prefix: []const u8, parts: []const []const u8) ?enum { mxfp8, bf16 } {
++/// One loaded projection's parts: each MXFP8/32 or unlisted (BF16); null when one is declared in another format. A stitched
++/// group may mix the two (local-inference-lab's Qwen4 NVFP4 keeps in_proj_a, in_proj_b and the indexer BF16 beside MXFP8
++/// q/k/v): the loader re-quantizes the BF16 parts' rows to MXFP8 as TF_FLASHNEXT_DENSE_MXFP8 does a whole projection.
++fn declared(entries: std.json.ObjectMap, layer: usize, prefix: []const u8, parts: []const []const u8) ?enum { mxfp8, bf16, mixed } {
+     var listed: usize = 0;
+     var buf: [256]u8 = undefined;
+     for (parts) |part| {
+@@ -170,7 +172,7 @@ fn declared(entries: std.json.ObjectMap, layer: usize, prefix: []const u8, parts
+         if (!projection(entries, name, "MXFP8", 32)) return null;
+         listed += 1;
+     }
+-    return if (listed == 0) .bf16 else if (listed == parts.len) .mxfp8 else null;
++    return if (listed == 0) .bf16 else if (listed == parts.len) .mxfp8 else .mixed;
+ }
+ 
+ /// The neurons a Living Weights pocket adds to each shared expert: cuda_widths.zig owns the limits and the name.
+@@ -529,18 +531,16 @@ test "mixed precision requires every routed, shared and attention declaration an
+     try std.testing.expectEqualStrings("quantization_config.kv_cache_quant_algo", modeloptMismatch(text, quant).?);
+     try quant.put(a, "kv_cache_quant_algo", .null);
+     try std.testing.expect(modeloptMismatch(text, quant) == null);
+-    // a projection loaded alone may be BF16 (unlisted); a stitched group may not mix MXFP8 and BF16 parts
++    // a projection loaded alone may be BF16 (unlisted); a stitched group may mix MXFP8 and BF16 (unlisted) parts
+     _ = entries.swapRemove("model.language_model.layers.47.self_attn.o_proj");
+     _ = entries.swapRemove("model.language_model.layers.3.mlp.shared_expert.up_proj");
+     try quant.put(a, "quantized_layers", .{ .object = entries });
+     try std.testing.expect(modeloptMismatch(text, quant) == null);
+-    _ = entries.swapRemove("model.language_model.layers.47.self_attn.k_proj");
+-    try quant.put(a, "quantized_layers", .{ .object = entries });
+-    try std.testing.expectEqualStrings("quantization_config.attention_projection", modeloptMismatch(text, quant).?);
+-    try addMxfp8(a, &entries, 47, "self_attn", "k_proj");
++    _ = entries.swapRemove("model.language_model.layers.47.self_attn.indexer.index_qk_proj");
+     _ = entries.swapRemove("model.language_model.layers.0.linear_attn.in_proj_a");
++    _ = entries.swapRemove("model.language_model.layers.0.linear_attn.in_proj_b");
+     try quant.put(a, "quantized_layers", .{ .object = entries });
+-    try std.testing.expectEqualStrings("quantization_config.attention_projection", modeloptMismatch(text, quant).?);
++    try std.testing.expect(modeloptMismatch(text, quant) == null);
+ }
+ 
+ test "NVIDIA's NVFP4 layout passes: routed experts NVFP4 with plain scales, every other projection BF16 (unlisted)" {
+diff --git a/zig/src/families/flashnext/cuda_projection_load.zig b/zig/src/families/flashnext/cuda_projection_load.zig
+index 3be9dd684..54a1d1522 100644
+--- a/zig/src/families/flashnext/cuda_projection_load.zig
++++ b/zig/src/families/flashnext/cuda_projection_load.zig
+@@ -19,10 +19,33 @@ pub const Micro = struct {
+     }
+ };
+ 
+-/// Own each plane before the store advances to a possibly different mapped shard.
++/// A BF16 [n, k] part as MXFP8 rows (E4M3 codes, one UE8M0 scale per 32 inputs: cuda_projection.zig's quantGroup), so it
++/// stitches under MXFP8 parts. Rows quantize independently, so a part's rows are the rows a whole re-quantized projection has.
++fn microFromBf16(a: std.mem.Allocator, w: core.safetensors.Tensor) !Micro {
++    if (w.dtype != .bf16 or w.rank != 2 or w.dim(0) == 0 or w.dim(1) == 0 or w.dim(1) % 64 != 0)
++        return error.UnexpectedTensor;
++    const n = w.dim(0);
++    const k = w.dim(1);
++    const count = try std.math.mul(usize, n, k);
++    if (w.bytes.len != try std.math.mul(usize, count, 2)) return error.UnexpectedTensor;
++    const codes = try a.alloc(u8, count);
++    errdefer a.free(codes);
++    const scales = try a.alloc(u8, count / 32);
++    errdefer a.free(scales);
++    var bits: [32]u16 = undefined;
++    for (0..count / 32) |g| {
++        for (&bits, 0..) |*v, i| v.* = std.mem.readInt(u16, w.bytes[(g * 32 + i) * 2 ..][0..2], .little);
++        scales[g] = projection.quantGroup(&bits, codes[g * 32 ..][0..32]);
++    }
++    return .{ .n = n, .k = k, .codes = codes, .scales = scales };
++}
++
++/// Own each plane before the store advances to a possibly different mapped shard. A BF16 part (one a mixed stitched group
++/// keeps unquantized) is re-quantized to MXFP8 here.
+ pub fn readMicro(a: std.mem.Allocator, store: anytype, prefix: []const u8) !Micro {
+     var buf: [512]u8 = undefined;
+     const w = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.weight", .{prefix}));
++    if (w.dtype == .bf16) return microFromBf16(a, w);
+     if (w.dtype != .f8_e4m3 or w.rank != 2 or w.dim(0) == 0 or w.dim(1) == 0 or w.dim(1) % 64 != 0)
+         return error.UnexpectedTensor;
+     const n = w.dim(0);
+-- 
+2.56.0.windows.4
+

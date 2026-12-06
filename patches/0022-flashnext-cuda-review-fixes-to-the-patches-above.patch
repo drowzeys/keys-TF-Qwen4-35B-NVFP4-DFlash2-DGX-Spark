@@ -1,0 +1,269 @@
+From c39f5a9d3c459ad89d4290a3d3352aa0f22a60ea Mon Sep 17 00:00:00 2001
+From: Arian Maleki <6453083+amaleki@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 22:06:10 -0800
+Subject: [PATCH 22/23] flashnext cuda: review fixes to the patches above
+
+bf16 slots' last row, the exact head for greedy rows, mixed stitched groups in any order, the kept-state key under
+TF_FLASHNEXT_DENSE_MXFP8, the shared expert's relaxed tile, the two-stage head's guards.
+---
+ zig/kernels/cuda/flashnext_head2.cuh          |  4 +-
+ .../families/flashnext/cuda_batch_head.zig    | 16 +++++--
+ .../families/flashnext/cuda_batch_kernels.zig |  6 +++
+ zig/src/families/flashnext/cuda_disk.zig      |  2 +
+ .../families/flashnext/cuda_moe_native.zig    |  1 +
+ zig/src/families/flashnext/cuda_mtp_draw.zig  | 48 -------------------
+ .../flashnext/cuda_projection_load.zig        |  8 +++-
+ zig/src/families/flashnext/cuda_prompt.zig    | 17 +++++--
+ .../families/flashnext/cuda_shared_split.zig  |  6 ++-
+ 9 files changed, 47 insertions(+), 61 deletions(-)
+
+diff --git a/zig/kernels/cuda/flashnext_head2.cuh b/zig/kernels/cuda/flashnext_head2.cuh
+index 4e701d9be..a6279a41c 100644
+--- a/zig/kernels/cuda/flashnext_head2.cuh
++++ b/zig/kernels/cuda/flashnext_head2.cuh
+@@ -78,7 +78,8 @@ extern "C" __global__ void __launch_bounds__(256) fn_head2_seed(const __nv_bfloa
+     float mine = CUDART_INF_F;
+     if (warp * 8 < k) {
+         const int g = lane >> 2, t = lane & 3;
+-        const int col = seeds[r * k + min(warp * 8 + g, k - 1)];
++        const int seed = seeds[r * k + min(warp * 8 + g, k - 1)];
++        const int col = max(seed, 0); // fn_row_topk writes -1 for a row with a non-finite score
+         float v0, v1;
+         exact8(reinterpret_cast<const uint32_t*>(xr), reinterpret_cast<const uint2*>(w), K, col, lane, v0, v1);
+         if (lane < 4) {
+@@ -88,6 +89,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_head2_seed(const __nv_bfloa
+             if (ok0) mine = isfinite(e0) ? fminf(mine, e0) : -CUDART_INF_F;
+             if (ok1) mine = isfinite(e1) ? fminf(mine, e1) : -CUDART_INF_F;
+         }
++        if (seed < 0) mine = -CUDART_INF_F; // no threshold: nothing is pruned
+     }
+     for (int o = 16; o; o >>= 1) mine = fminf(mine, __shfl_xor_sync(0xffffffffu, mine, o));
+     if (lane == 0) low[warp] = mine;
+diff --git a/zig/src/families/flashnext/cuda_batch_head.zig b/zig/src/families/flashnext/cuda_batch_head.zig
+index 678c7e9d7..e55b5523b 100644
+--- a/zig/src/families/flashnext/cuda_batch_head.zig
++++ b/zig/src/families/flashnext/cuda_batch_head.zig
+@@ -31,7 +31,7 @@ pub fn head(self: anytype, logits_host: ?[]u8) !void {
+             }
+             try self.readoutKeep(self.m.mixer, 0, n, mixer_keep);
+             const out = if (self.hooks.logits_out != 0) self.hooks.logits_out else return error.UnexpectedTensor;
+-            if (if (logits_host == null) fast(self, n) else null) |h2| try h2.project(self, self.m.head.native.?, out, n, self.hooks.head_k) else try self.projectHead(out, n);
++            if (if (logits_host == null) fast(self, n) else null) |h2| try h2.project(self, self.m.head.native.?, out, n, self.hooks.head_k) else try projectHeadAs(self, out, n, self.hooks.head_k != 0);
+             row0 = 0;
+             for (self.lanes) |l| {
+                 try self.copy(l.logits, out + row0 * vocab * 2, l.rows * vocab * 2);
+@@ -58,13 +58,14 @@ pub fn head(self: anytype, logits_host: ?[]u8) !void {
+                 try self.copy(s.h, s.h + r * wide * 2, wide * 2);
+                 try self.copy(s.pss, s.pss + r * pss_n * 4, pss_n * 4);
+                 try self.copy(s.inj, s.inj + r * streams * 2, streams * 2);
+-                try self.copy(s.y, s.y + r * s.slots * dims * 4, s.slots * dims * 4);
++                const yb: usize = if (self.slots_b16) 2 else 4; // TF_FLASHNEXT_MOE_B16: the slots' rows are bf16
++                try self.copy(s.y, s.y + r * s.slots * dims * yb, s.slots * dims * yb);
+                 try self.copy(s.wts, s.wts + r * s.slots * 4, s.slots * 4);
+                 if (self.pending_f32) try self.copy(s.moe_f32, s.moe_f32 + r * dims * 4, dims * 4);
+             }
+             if (self.hooks.streams == 0) try self.writeback(0, 1);
+             try self.readout(self.m.mixer, 0, 1);
+-            try self.projectHead(s.logits, 1);
++            try projectHeadAs(self, s.logits, 1, true); // a prompt's last row: one row, the exact head
+             if (logits_host) |lh| {
+                 try self.complete();
+                 const d = self.stream.d;
+@@ -85,9 +86,16 @@ fn fast(self: anytype, n: usize) ?*const @import("cuda_head2.zig").Head2 {
+ 
+ /// Column tiles keep their own reduction order; each gathered row restores global vocabulary order.
+ pub fn projectHead(self: anytype, out: u64, n: usize) !void {
++    return projectHeadAs(self, out, n, false);
++}
++
++/// `exact`: rows whose argmax must be the two-stage head's (greedy rows, a prompt's last row) skip the MXFP8 copy
++/// of TF_FLASHNEXT_HEAD_FULL_MXFP8, so a greedy reply does not depend on which path a round's rows took.
++pub fn projectHeadAs(self: anytype, out: u64, n: usize, exact: bool) !void {
+     const s = self.s;
+     if (self.m.head.n == vocab) {
+-        _ = try self.lane(s.mixed, s.xsm, self.m.head_full orelse self.m.head, out, s.dummy, n, 1);
++        const w = if (exact) self.m.head else self.m.head_full orelse self.m.head;
++        _ = try self.lane(s.mixed, s.xsm, w, out, s.dummy, n, 1);
+         return;
+     }
+     if (self.m.head.n != vocab / 2 or n > s.cap or n > s.head_rows) return error.UnexpectedTensor;
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index 23ca8d16c..28aa70444 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -193,6 +193,12 @@ pub const Kernels = struct {
+         return k.nativeMatmul(s, x, ldx, m, w, y, part, out);
+     }
+ 
++    /// matmul for the shared expert's gate and up: a prompt pass's MXFP8 weights take the relaxed tile under forms.shared_mx.
++    pub fn sharedMatmul(k: *const Kernels, relaxed: bool, s: cuda.Stream, x: u64, ldx: usize, m: usize, w: cuda.qmmf.Weight, y: u64, part: u64) !void {
++        if (relaxed and k.native_lane.prompt_mx != null and w.mode == .mxfp8) return k.native_lane.matmulPromptMx(s, x, ldx, m, w, y, .bf16);
++        return k.native_lane.matmul(s, x, ldx, m, w, y, part);
++    }
++
+     /// TF_FLASHNEXT_PROFILE=1: each chunk's wall time (synchronized) and its host n-gram gather on stderr.
+     pub fn profile() bool {
+         // the startup check refused every malformed value already, so a plain default stands here
+diff --git a/zig/src/families/flashnext/cuda_disk.zig b/zig/src/families/flashnext/cuda_disk.zig
+index 46d5f99ab..8f6e4a998 100644
+--- a/zig/src/families/flashnext/cuda_disk.zig
++++ b/zig/src/families/flashnext/cuda_disk.zig
+@@ -130,6 +130,8 @@ pub fn policyOf(c: anytype) [13]u64 {
+     grids.update(std.mem.asBytes(&f.mx_min_n)); // TF_FLASHNEXT_PROMPT_MX128: the MXFP8 projections on the relaxed prompt tile
+     if (f.shared_mx) grids.update("shared_mx"); // TF_FLASHNEXT_PROMPT_SHARED_MX; off leaves the key as it was
+     if (f.moe_b16) grids.update("moe_b16"); // TF_FLASHNEXT_MOE_B16; off leaves the key as it was
++    const proj = @import("cuda_projection.zig"); // TF_FLASHNEXT_DENSE_MXFP8 (1 or all); off leaves the key as it was
++    if (proj.requantize(.body) catch false) grids.update(if (proj.requantize(.head) catch false) "dense_mx_all" else "dense_mx");
+     if (f.gdn_wy) grids.update("gdn_wy"); // TF_FLASHNEXT_GDN_WY; off leaves the key as it was
+     if (@import("cuda_prompt_knobs.zig").qsaTc()) grids.update("qsa_tc"); // TF_FLASHNEXT_QSA_TC; off leaves the key as it was
+     return .{
+diff --git a/zig/src/families/flashnext/cuda_moe_native.zig b/zig/src/families/flashnext/cuda_moe_native.zig
+index bc449e226..28b56e077 100644
+--- a/zig/src/families/flashnext/cuda_moe_native.zig
++++ b/zig/src/families/flashnext/cuda_moe_native.zig
+@@ -15,6 +15,7 @@ const experts_n = wt.experts_n;
+ /// the knob's floor, and the shared expert's MXFP8 down into its slot's stride.
+ pub fn slotsB16(self: anytype, native: *const mixed.Owned, n: usize) bool {
+     if (n < @import("cuda_prompt_knobs.zig").moe_b16_min_rows or native.world != 1 or native.split_shared or native.experts.format != .nvfp4) return false;
++    if (!self.tri.writebackOwned()) return false; // hcWritebackMoeB16 runs on our glue alone
+     if (!nvfp4_tile.downB16(self.k, nvfp4_tile.size(self.k, n))) return false;
+     const w = native.shared[2].native orelse return false;
+     return w.mode == .mxfp8 and w.n == dims and cuda.qmmf_shared.eligible(self.k.native_lane, n, w, native.shared_width, self.s.slots * dims);
+diff --git a/zig/src/families/flashnext/cuda_mtp_draw.zig b/zig/src/families/flashnext/cuda_mtp_draw.zig
+index 7d0bafcc5..3912a9c87 100644
+--- a/zig/src/families/flashnext/cuda_mtp_draw.zig
++++ b/zig/src/families/flashnext/cuda_mtp_draw.zig
+@@ -85,54 +85,6 @@ fn candidates(h: *const mtp.Head, st: cuda.Stream, d: *mtp.Draft, scores: u64, v
+     return .{ .vals = vals, .cols = cols };
+ }
+ 
+-/// candidates' kernel alone (readCandidates after a synchronize reads it).
+-fn launchCandidates(h: *const mtp.Head, st: cuda.Stream, d: *mtp.Draft, scores: u64, v: usize, ld: usize, rows: usize, k: usize) !void {
+-    const tv = d.best.ptr + max_rows * 16;
+-    try h.topk(st, scores, v, ld, rows, k, tv, tv + max_rows * topk_max * 2);
+-}
+-
+-fn readCandidates(st: cuda.Stream, d: *mtp.Draft, rows: usize, k: usize) !struct { vals: []u16, cols: []i32 } {
+-    const tv = d.best.ptr + max_rows * 16;
+-    const tc = tv + max_rows * topk_max * 2;
+-    const vals = d.host[0 .. rows * k];
+-    const cols: []i32 = @alignCast(std.mem.bytesAsSlice(i32, std.mem.sliceAsBytes(d.host[max_rows * topk_max ..][0 .. 2 * rows * k])));
+-    try copyReady(st, std.mem.sliceAsBytes(vals), tv);
+-    try copyReady(st, std.mem.sliceAsBytes(cols), tc);
+-    return .{ .vals = vals, .cols = cols };
+-}
+-
+-/// draws over several windows: each one's kernels queued, one synchronize, then each window read as draws reads it.
+-/// A window draws needs whole rows for (masks, a wider top_k) takes draws itself afterwards.
+-pub fn drawsMany(h: *const mtp.Head, st: cuda.Stream, gpa: std.mem.Allocator, ds: []const *mtp.Draft, sms: []const ?Sampling, masks: []const []const u32, outs: []const []u32) !void {
+-    for (ds, sms, masks) |d, sm, m| {
+-        if (m.len != 0) continue;
+-        try h.best(st, d.logits.ptr, vocab, vocab, d.rows, d.best.ptr);
+-        if (mtp.isSampled(sm) and usable(sm.?)) try launchCandidates(h, st, d, d.logits.ptr, vocab, vocab, d.rows, sm.?.top_k);
+-    }
+-    try st.synchronize();
+-    if (@import("cuda_head2.zig").current) |h2| h2.report(st);
+-    for (ds, sms, masks, outs) |d, sm, m, out| {
+-        const n = d.rows;
+-        var pending: [max_rows]u32 = undefined;
+-        if (m.len == 0 and !mtp.isSampled(sm)) {
+-            try checkBest(st, d, null);
+-            for (pending[0..n], 0..) |*t, r| t.* = try full.pickBest(d.best_host[r * 4 ..][0..4].*);
+-        } else if (m.len == 0 and usable(sm.?)) {
+-            const k: usize = sm.?.top_k;
+-            const c = try readCandidates(st, d, n, k);
+-            try checkBest(st, d, null);
+-            for (pending[0..n], 0..) |*t, r| t.* = drawTopk(gpa, c.vals[r * k ..][0..k], c.cols[r * k ..][0..k], null, d.fed0 + 1 + r, sm.?) catch |err| {
+-                if (err == error.ProposalNonfinite) badVerify(d, r, d.best_host[r * 4 ..][0..4].*, null, false);
+-                return err;
+-            };
+-        } else {
+-            try draws(h, st, gpa, d, sm, m, out);
+-            continue;
+-        }
+-        @memcpy(out[0..n], pending[0..n]);
+-    }
+-}
+-
+ /// The head's sampled draft from its candidates: drawRow's draw, and the drawn token's probability under `lse`.
+ pub fn pickHead(h: *const mtp.Head, st: cuda.Stream, gpa: std.mem.Allocator, d: *mtp.Draft, lse: f32, position: u64, s: Sampling) !Pick {
+     const n = h.ids.len;
+diff --git a/zig/src/families/flashnext/cuda_projection_load.zig b/zig/src/families/flashnext/cuda_projection_load.zig
+index 54a1d1522..41aa96426 100644
+--- a/zig/src/families/flashnext/cuda_projection_load.zig
++++ b/zig/src/families/flashnext/cuda_projection_load.zig
+@@ -124,7 +124,13 @@ pub fn loadStitched(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, pre
+     if (names.len == 0) return error.UnexpectedTensor;
+     var buf: [512]u8 = undefined;
+     const first = try store.tensor(try std.fmt.bufPrint(&buf, "{s}{s}.weight", .{ prefix, names[0] }));
+-    if (first.dtype == .f8_e4m3) {
++    var micro = first.dtype == .f8_e4m3;
++    if (first.dtype == .bf16) for (names[1..]) |name| {
++        // a mixed group (cuda_config.declared's .mixed): its BF16 parts are quantized beside the MXFP8 ones
++        const t = try store.tensor(try std.fmt.bufPrint(&buf, "{s}{s}.weight", .{ prefix, name }));
++        if (t.dtype == .f8_e4m3) micro = true;
++    };
++    if (micro) {
+         var value = try readStitched(a, store, prefix, names);
+         defer value.deinit(a);
+         if (value.n != n or value.k != k) return error.UnexpectedTensor;
+diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
+index f22bf85cb..1ab0798c5 100644
+--- a/zig/src/families/flashnext/cuda_prompt.zig
++++ b/zig/src/families/flashnext/cuda_prompt.zig
+@@ -204,15 +204,19 @@ pub const Engine = struct {
+         }
+         errdefer e.head_q.free();
+         e.head2 = null;
+-        if (head_tensor.dtype == .bf16 and world == 1 and !(try @import("cuda_head.zig").enabled()) and @import("cuda_head2.zig").enabled()) {
++        const head_bf16 = if (e.head_q.native) |w| w.mode == .bf16 else false; // TF_FLASHNEXT_DENSE_MXFP8=all: no BF16 head to pair with
++        if (head_tensor.dtype == .bf16 and head_bf16 and world == 1 and !(try @import("cuda_head.zig").enabled()) and @import("cuda_head2.zig").enabled()) {
+             e.head2 = try @import("cuda_head2.zig").Head2.load(gpa, driver, head_tensor.bytes);
+             @import("cuda_head2.zig").current = e.head2;
+         }
+-        errdefer if (e.head2) |h2| h2.free(gpa);
++        errdefer if (e.head2) |h2| {
++            if (@import("cuda_head2.zig").current == h2) @import("cuda_head2.zig").current = null;
++            h2.free(gpa);
++        };
+         e.head_mx = null;
+-        if (e.head2 != null and e.head_q.native != null and e.head_q.native.?.mode == .bf16 and @import("cuda_projection.zig").headFullMx()) {
++        if (e.head2 != null and @import("cuda_projection.zig").headFullMx()) {
+             e.head_mx = try @import("cuda_projection.zig").denseMx(gpa, driver, head_tensor);
+-            std.log.info("flashnext: lm_head: two-stage (BF16) for greedy rows, an MXFP8 copy for whole rows", .{});
++            std.log.info("flashnext: lm_head: two-stage (BF16) for greedy rows, an MXFP8 copy for sampled whole rows", .{});
+         }
+         errdefer if (e.head_mx) |*h| h.free();
+         var pack_mod = try cuda.Module.load(driver, cuda.kernels.experts_pack);
+@@ -266,7 +270,10 @@ pub const Engine = struct {
+         e.batch_k.deinit();
+         e.ngram.deinit();
+         for (e.layers[0..e.n_layers]) |*l| l.free(e.gpa);
+-        if (e.head2) |h2| h2.free(e.gpa);
++        if (e.head2) |h2| {
++            if (@import("cuda_head2.zig").current == h2) @import("cuda_head2.zig").current = null;
++            h2.free(e.gpa);
++        }
+         if (e.head_mx) |*h| h.free();
+         e.head_q.free();
+         e.mixer.free();
+diff --git a/zig/src/families/flashnext/cuda_shared_split.zig b/zig/src/families/flashnext/cuda_shared_split.zig
+index ca16ae2ac..37c5e5bc1 100644
+--- a/zig/src/families/flashnext/cuda_shared_split.zig
++++ b/zig/src/families/flashnext/cuda_shared_split.zig
+@@ -9,8 +9,10 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize) !void {
+     const dims = wt.dims;
+     const glue = self.tri.own orelse return error.NativeGlueRequired;
+     const width = if (native.split_shared) native.shared_width / 2 else native.shared_width;
+-    try self.k.native_lane.matmul(self.stream, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part);
+-    try self.k.native_lane.matmul(self.stream, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part);
++    // a whole (unsplit) shared expert's prompt rows may take the relaxed MXFP8 tile (TF_FLASHNEXT_PROMPT_SHARED_MX)
++    const relaxed = !native.split_shared and self.k.forms.shared_mx and self.hooks.prompt;
++    try self.k.sharedMatmul(relaxed, self.stream, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part);
++    try self.k.sharedMatmul(relaxed, self.stream, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part);
+     try glue.sharedSwiGLU(self.stream, s.shared_gate, s.shared_up, s.shared_act, n, width);
+     var input = s.shared_act;
+     if (native.split_shared) {
+-- 
+2.56.0.windows.4
+

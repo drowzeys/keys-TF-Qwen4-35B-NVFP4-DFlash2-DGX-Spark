@@ -46,6 +46,9 @@ if [ "$LOOP" = 1 ]; then
   [ -f "$A/loop_adapter_mlx.safetensors" ] || { echo "no adapter at $A: run ./oneshot.sh --loop"; exit 1; }
   ARGS+=(--loop "$A" --loop-depth "$DEPTH")
   MODE="DFlash2, looped depth $DEPTH"
+  # patch 0018 turns the two-stage lm_head on by default and it was not run with the loop: off here unless the
+  # caller's environment sets it (the full lm_head for every pass, so TF_FLASHNEXT_HEAD_FULL_MXFP8 has no effect)
+  export TF_FLASHNEXT_HEAD_TWOSTAGE="${TF_FLASHNEXT_HEAD_TWOSTAGE-0}"
 fi
 export TF_FLASHNEXT_CHUNK_SOLO="${TF_FLASHNEXT_CHUNK_SOLO-16384}"
 setsid "$BIN" "${ARGS[@]}" ${EXTRA[@]+"${EXTRA[@]}"} > "$LOG" 2>&1 < /dev/null &
